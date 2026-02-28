@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Knight of the Maze Tunnels</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at top, #1b1b2b 0, #050509 60%, #000 100%);
+      color: #eee;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    #gameContainer {
+      position: relative;
+      width: 800px;
+      height: 450px;
+      box-shadow: 0 0 40px rgba(0, 0, 0, 0.9);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #000;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      image-rendering: pixelated;
+      background: #050509;
+    }
+
+    #ui {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    #topInfo {
+      font-size: 13px;
+      text-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
+    }
+
+    #bottomInfo {
+      align-self: center;
+      text-align: center;
+      font-size: 14px;
+      text-shadow: 0 0 8px rgba(0, 0, 0, 0.9);
+      margin-bottom: 6px;
+      max-width: 90%;
+    }
+
+    #title {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      margin-bottom: 2px;
+      text-transform: uppercase;
+    }
+
+    .hint {
+      color: #ccccff;
+    }
+
+    .status {
+      margin-top: 4px;
+      color: #ffdf9f;
+    }
+
+    .health {
+      margin-top: 2px;
+      color: #ff9f9f;
+    }
+
+    .footer {
+      font-size: 11px;
+      color: #aaa;
+    }
+  </style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="game" width="800" height="450"></canvas>
+  <div id="ui">
+    <div id="topInfo">
+      <div id="title">Knight of the Maze Tunnels</div>
+      <div class="hint">
+        Move: W / A / S / D or Arrow Keys &nbsp;|&nbsp;
+        Attack: J &nbsp;|&nbsp;
+        Restart: R
+      </div>
+      <div id="status" class="status"></div>
+      <div id="health" class="health"></div>
+    </div>
+    <div id="bottomInfo">
+      A vast maze of tunnels winds through the dungeon. Hunt the crawling horrors,
+      find the princess hidden in one of the far chambers, then escort her safely back
+      to the entrance.
+      <div class="footer">There are many paths; only one leads to her.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const statusEl = document.getElementById("status");
+  const healthEl = document.getElementById("health");
+
+  const keys = {};
+  window.addEventListener("keydown", (e) => {
+    const handled = [
+      "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+      "KeyA", "KeyD", "KeyW", "KeyS",
+      "KeyJ", "KeyR"
+    ];
+    if (handled.includes(e.code)) e.preventDefault();
+    keys[e.code] = true;
+  });
+  window.addEventListener("keyup", (e) => {
+    keys[e.code] = false;
+  });
+
+  // --- World setup ---
+
+  const TILE_SIZE = 16;
+  const MAP_W = 140; // much wider
+  const MAP_H = 80;  // much taller
+  const VIEW_SCALE = 2; // zoomed in closer to the knight
+
+  const WORLD_WIDTH = MAP_W * TILE_SIZE;
+  const WORLD_HEIGHT = MAP_H * TILE_SIZE;
+
+  let map = []; // 0 = floor, 1 = wall
+  let torches = [];
+
+  let knight, princess, worms = [];
+  let phase = "to_princess"; // "to_princess", "escort", "won", "dead"
+  let cameraX = 0;
+  let cameraY = 0;
+  let lastTime = 0;
+
+  const KNIGHT_SPEED = 120;
+  const MAX_HEALTH = 5;
+  let attackTimer = 0;
+  let attackCooldown = 0;
+  let invincibleTimer = 0;
+
+  let ENTRANCE_TILE_X = 3;
+  let ENTRANCE_TILE_Y = Math.floor(MAP_H / 2);
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function rectsOverlap(a, b) {
+    return (
+      a.x < b.x + b.w &&
+      a.x + a.w > b.x &&
+      a.y < b.y + b.h &&
+      a.y + a.h > b.y
+    );
+  }
+
+  function dist(a, b) {
+    const dx = a.x - b.x;
+    const dy = a.y - b.y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function isWall(tx, ty) {
+    if (tx < 0 || ty < 0 || tx >= MAP_W || ty >= MAP_H) return true;
+    return map[ty][tx] === 1;
+  }
+
+  // --- Map generation: winding main path + side tunnels + random chamber for princess ---
+
+  function carveDisk(cx, cy, radius) {
+    const r2 = radius * radius;
+    for (let y = cy - radius; y <= cy + radius; y++) {
+      if (y <= 1 || y >= MAP_H - 1) continue;
+      for (let x = cx - radius; x <= cx + radius; x++) {
+        if (x <= 1 || x >= MAP_W - 1) continue;
+        const dx = x - cx;
+        const dy = y - cy;
+        if (dx * dx + dy * dy <= r2) {
+          map[y][x] = 0;
+        }
+      }
+    }
+  }
+
+  function createMap() {
+    map = new Array(MAP_H)
+      .fill(0)
+      .map(() => new Array(MAP_W).fill(1));
+    torches = [];
+
+    ENTRANCE_TILE_X = 3;
+    ENTRANCE_TILE_Y = Math.floor(MAP_H / 2);
+
+    let x = ENTRANCE_TILE_X;
+    let y = ENTRANCE_TILE_Y;
+    const corridorRadius = 3; // wide tunnels
+
+    carveDisk(x, y, corridorRadius);
+    torches.push({ x: (x + 0.5) * TILE_SIZE, y: (y + 0.5) * TILE_SIZE });
+
+    let princessTileX = x;
+    let princessTileY = y;
+
+    function randomDir(biasRight = 0.6) {
+      const r = Math.random();
+      if (r < biasRight) return { dx: 1, dy: 0 }; // mostly go right
+      if (r < biasRight + 0.2) return { dx: 0, dy: -1 };
+      return { dx: 0, dy: 1 };
+    }
+
+    function carveBranch(bx, by) {
+      const len = 10 + Math.floor(Math.random() * 25);
+      let x = bx;
+      let y = by;
+      let dirOptions = [
+        { dx: 1, dy: 0 },
+        { dx: -1, dy: 0 },
+        { dx: 0, dy: 1 },
+        { dx: 0, dy: -1 }
+      ];
+      // avoid immediately going left back into main path too often
+      dirOptions = dirOptions.sort(() => Math.random() - 0.5);
+
+      let dir = dirOptions[0];
+      for (let i = 0; i < len; i++) {
+        carveDisk(x, y, corridorRadius - 1);
+        if (Math.random() < 0.06) {
+          torches.push({ x: (x + 0.5) * TILE_SIZE, y: (y + 0.5) * TILE_SIZE });
+        }
+        x = clamp(x + dir.dx, 3, MAP_W - 4);
+        y = clamp(y + dir.dy, 3, MAP_H - 4);
+      }
+
+      // small side chamber at end
+      if (Math.random() < 0.5) {
+        carveDisk(x, y, corridorRadius + 1 + Math.floor(Math.random() * 2));
+      }
+    }
+
+    let steps = 0;
+    const maxSteps = MAP_W * 3;
+
+    while (x < MAP_W - 10 && steps < maxSteps) {
+      carveDisk(x, y, corridorRadius);
+      if (Math.random() < 0.1) {
+        torches.push({ x: (x + 0.5) * TILE_SIZE, y: (y + 0.5) * TILE_SIZE });
+      }
+
+      // sometimes branch
+      if (Math.random() < 0.18) {
+        carveBranch(x, y);
+      }
+
+      const dir = randomDir(0.65);
+      x = clamp(x + dir.dx, 4, MAP_W - 5);
+      y = clamp(y + dir.dy, 4, MAP_H - 5);
+
+      princessTileX = x;
+      princessTileY = y;
+      steps++;
+    }
+
+    // Large chamber around where the main path ended (princess chamber)
+    carveDisk(princessTileX, princessTileY, corridorRadius + 4);
+
+    // Add some attached hollow lobes to make it feel like a real room
+    for (let i = 0; i < 3; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const distT = 4 + Math.random() * 4;
+      const ox = princessTileX + Math.round(Math.cos(angle) * distT);
+      const oy = princessTileY + Math.round(Math.sin(angle) * distT);
+      carveDisk(ox, oy, corridorRadius + 2);
+    }
+
+    // Extra torches around chamber
+    for (let i = 0; i < 5; i++) {
+      const angle = (Math.PI * 2 * i) / 5;
+      const ox = princessTileX + Math.round(Math.cos(angle) * 4);
+      const oy = princessTileY + Math.round(Math.sin(angle) * 3);
+      torches.push({ x: (ox + 0.5) * TILE_SIZE, y: (oy + 0.5) * TILE_SIZE });
+    }
+
+    return { princessTileX, princessTileY };
+  }
+
+  function resetGame() {
+    const { princessTileX, princessTileY } = createMap();
+
+    knight = {
+      x: (ENTRANCE_TILE_X + 0.5) * TILE_SIZE,
+      y: (ENTRANCE_TILE_Y + 0.5) * TILE_SIZE,
+      w: 14,
+      h: 18,
+      facingX: 1,
+      facingY: 0,
+      health: MAX_HEALTH
+    };
+
+    princess = {
+      x: (princessTileX + 0.5) * TILE_SIZE,
+      y: (princessTileY + 0.5) * TILE_SIZE,
+      w: 16,
+      h: 22,
+      following: false
+    };
+
+    worms = [];
+    // Place many worms on floor tiles, avoiding start and princess chamber
+    for (let y = 2; y < MAP_H - 2; y++) {
+      for (let x = 4; x < MAP_W - 4; x++) {
+        if (map[y][x] === 0 && Math.random() < 0.04) {
+          const wx = (x + 0.5) * TILE_SIZE;
+          const wy = (y + 0.5) * TILE_SIZE;
+          const startPos = {
+            x: (ENTRANCE_TILE_X + 0.5) * TILE_SIZE,
+            y: (ENTRANCE_TILE_Y + 0.5) * TILE_SIZE
+          };
+          const princessPos = { x: princess.x, y: princess.y };
+          if (dist({ x: wx, y: wy }, startPos) < 80) continue;
+          if (dist({ x: wx, y: wy }, princessPos) < 120) continue;
+
+          const angle = Math.random() * Math.PI * 2;
+          const speed = 25 + Math.random() * 25;
+          worms.push({
+            x: wx,
+            y: wy,
+            r: 9 + Math.random() * 4,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            alive: true
+          });
+        }
+      }
+    }
+
+    phase = "to_princess";
+    attackTimer = 0;
+    attackCooldown = 0;
+    invincibleTimer = 0;
+    cameraX = 0;
+    cameraY = 0;
+
+    statusEl.textContent = "Search the twisting tunnels to find the princess.";
+    updateHealthUI();
+  }
+
+  function updateHealthUI() {
+    healthEl.textContent = "Health: " + "♥".repeat(knight.health) +
+      " ".repeat(MAX_HEALTH - knight.health);
+  }
+
+  // --- Movement & collisions ---
+
+  function moveEntity(entity, dx, dy) {
+    // Move X
+    if (dx !== 0) {
+      let newX = entity.x + dx;
+      const halfW = entity.w / 2;
+      const halfH = entity.h / 2;
+
+      const left = Math.floor((newX - halfW) / TILE_SIZE);
+      const right = Math.floor((newX + halfW) / TILE_SIZE);
+      const top = Math.floor((entity.y - halfH) / TILE_SIZE);
+      const bottom = Math.floor((entity.y + halfH) / TILE_SIZE);
+
+      let blocked = false;
+      for (let ty = top; ty <= bottom; ty++) {
+        if (isWall(left, ty) || isWall(right, ty)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) entity.x = newX;
+    }
+
+    // Move Y
+    if (dy !== 0) {
+      let newY = entity.y + dy;
+      const halfW = entity.w / 2;
+      const halfH = entity.h / 2;
+
+      const left = Math.floor((entity.x - halfW) / TILE_SIZE);
+      const right = Math.floor((entity.x + halfW) / TILE_SIZE);
+      const top = Math.floor((newY - halfH) / TILE_SIZE);
+      const bottom = Math.floor((newY + halfH) / TILE_SIZE);
+
+      let blocked = false;
+      for (let tx = left; tx <= right; tx++) {
+        if (isWall(tx, top) || isWall(tx, bottom)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (!blocked) entity.y = newY;
+    }
+  }
+
+  function handleInput(dt) {
+    const left = keys["ArrowLeft"] || keys["KeyA"];
+    const right = keys["ArrowRight"] || keys["KeyD"];
+    const up = keys["ArrowUp"] || keys["KeyW"];
+    const down = keys["ArrowDown"] || keys["KeyS"];
+
+    let mx = 0;
+    let my = 0;
+    if (left) mx -= 1;
+    if (right) mx += 1;
+    if (up) my -= 1;
+    if (down) my += 1;
+
+    if (mx !== 0 || my !== 0) {
+      const len = Math.sqrt(mx * mx + my * my);
+      mx /= len;
+      my /= len;
+      knight.facingX = mx;
+      knight.facingY = my;
+    }
+
+    const speed = KNIGHT_SPEED;
+    moveEntity(knight, mx * speed * dt, my * speed * dt);
+
+    if (attackCooldown > 0) attackCooldown -= dt;
+    if (attackTimer > 0) {
+      attackTimer -= dt;
+      if (attackTimer < 0) attackTimer = 0;
+    }
+
+    if (keys["KeyJ"] && attackCooldown <= 0) {
+      attackTimer = 0.18;
+      attackCooldown = 0.4;
+    }
+  }
+
+  function collidesWithWall(entity) {
+    const halfW = entity.w / 2;
+    const halfH = entity.h / 2;
+    const left = Math.floor((entity.x - halfW) / TILE_SIZE);
+    const right = Math.floor((entity.x + halfW) / TILE_SIZE);
+    const top = Math.floor((entity.y - halfH) / TILE_SIZE);
+    const bottom = Math.floor((entity.y + halfH) / TILE_SIZE);
+
+    for (let ty = top; ty <= bottom; ty++) {
+      for (let tx = left; tx <= right; tx++) {
+        if (isWall(tx, ty)) return true;
+      }
+    }
+    return false;
+  }
+
+  function updateWorms(dt) {
+    for (const w of worms) {
+      if (!w.alive) continue;
+      const temp = { x: w.x, y: w.y, w: w.r * 2, h: w.r * 2 };
+
+      // X
+      temp.x = w.x + w.vx * dt;
+      if (!collidesWithWall(temp)) {
+        w.x = temp.x;
+      } else {
+        w.vx *= -1;
+      }
+
+      // Y
+      temp.y = w.y + w.vy * dt;
+      if (!collidesWithWall(temp)) {
+        w.y = temp.y;
+      } else {
+        w.vy *= -1;
+      }
+    }
+  }
+
+  function updatePrincess(dt) {
+    if (!princess.following) return;
+    const followDist = 32;
+    const maxSpeed = 90;
+    const target = {
+      x: knight.x - knight.facingX * 10,
+      y: knight.y - knight.facingY * 10
+    };
+    const dx = target.x - princess.x;
+    const dy = target.y - princess.y;
+    const d = Math.sqrt(dx * dx + dy * dy) || 1;
+
+    if (d > followDist) {
+      const vx = (dx / d) * maxSpeed * dt;
+      const vy = (dy / d) * maxSpeed * dt;
+      moveEntity(princess, vx, vy);
+    }
+  }
+
+  function handleCollisions(dt) {
+    const knightRect = {
+      x: knight.x - knight.w / 2,
+      y: knight.y - knight.h / 2,
+      w: knight.w,
+      h: knight.h
+    };
+
+    // Attack box
+    const attacking = attackTimer > 0;
+    let attackBox = null;
+    if (attacking) {
+      let dirX = knight.facingX || (knight.facingY === 0 ? 1 : 0);
+      let dirY = knight.facingY;
+      const atkLen = 30;
+      const atkW = 14;
+      const cx = knight.x;
+      const cy = knight.y;
+
+      if (Math.abs(dirX) >= Math.abs(dirY)) {
+        const x = cx + dirX * (knight.w / 2 + atkLen / 2);
+        attackBox = {
+          x: x - atkLen / 2,
+          y: cy - atkW / 2,
+          w: atkLen,
+          h: atkW
+        };
+      } else {
+        const y = cy + dirY * (knight.h / 2 + atkLen / 2);
+        attackBox = {
+          x: cx - atkW / 2,
+          y: y - atkLen / 2,
+          w: atkW,
+          h: atkLen
+        };
+      }
+    }
+
+    if (invincibleTimer > 0) invincibleTimer -= dt;
+
+    // Worm interactions
+    for (const w of worms) {
+      if (!w.alive) continue;
+
+      const wormRect = {
+        x: w.x - w.r,
+        y: w.y - w.r,
+        w: w.r * 2,
+        h: w.r * 2
+      };
+
+      // Sword vs worm
+      if (attacking && attackBox && rectsOverlap(attackBox, wormRect)) {
+        w.alive = false;
+        continue;
+      }
+
+      // Worm vs knight
+      if (rectsOverlap(knightRect, wormRect) && phase !== "won") {
+        if (invincibleTimer <= 0) {
+          knight.health -= 1;
+          invincibleTimer = 1.0;
+          updateHealthUI();
+          if (knight.health <= 0) {
+            phase = "dead";
+            statusEl.textContent = "You were devoured by the tunnel worms. Press R to try again.";
+          }
+        }
+      }
+
+      // Worm vs princess
+      if (princess.following) {
+        const prRect = {
+          x: princess.x - princess.w / 2,
+          y: princess.y - princess.h / 2,
+          w: princess.w,
+          h: princess.h
+        };
+        if (rectsOverlap(prRect, wormRect)) {
+          phase = "dead";
+          statusEl.textContent = "The princess was taken by the horrors. Press R to try again.";
+        }
+      }
+    }
+
+    // Knight reaches princess
+    const prRect = {
+      x: princess.x - princess.w / 2,
+      y: princess.y - princess.h / 2,
+      w: princess.w,
+      h: princess.h
+    };
+    if (phase === "to_princess" && rectsOverlap(knightRect, prRect)) {
+      phase = "escort";
+      princess.following = true;
+      statusEl.textContent = "You found the princess! Lead her out through the maze to the entrance.";
+    }
+
+    // Win condition: both near entrance tiles
+    if (phase === "escort") {
+      const exitPos = {
+        x: (ENTRANCE_TILE_X + 0.5) * TILE_SIZE,
+        y: (ENTRANCE_TILE_Y + 0.5) * TILE_SIZE
+      };
+      if (dist(knight, exitPos) < 28 && dist(princess, exitPos) < 34) {
+        phase = "won";
+        statusEl.textContent = "You escaped the maze together! Press R to play again.";
+      }
+    }
+  }
+
+  function updateCamera() {
+    const viewW = canvas.width / VIEW_SCALE;
+    const viewH = canvas.height / VIEW_SCALE;
+    cameraX = clamp(knight.x - viewW / 2, 0, Math.max(0, WORLD_WIDTH - viewW));
+    cameraY = clamp(knight.y - viewH / 2, 0, Math.max(0, WORLD_HEIGHT - viewH));
+  }
+
+  // --- Rendering ---
+
+  function drawMap() {
+    for (let y = 0; y < MAP_H; y++) {
+      for (let x = 0; x < MAP_W; x++) {
+        const px = x * TILE_SIZE;
+        const py = y * TILE_SIZE;
+
+        if (map[y][x] === 1) {
+          // Wall tile: darker stone with a slightly lighter top edge
+          const base = 18 + ((x * 7 + y * 11) % 6);
+          ctx.fillStyle = `rgb(${base}, ${base}, ${base + 8})`;
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+
+          // Top highlight if tile above is floor
+          if (y > 0 && map[y - 1][x] === 0) {
+            ctx.fillStyle = `rgba(180,180,210,0.25)`;
+            ctx.fillRect(px, py, TILE_SIZE, 3);
+          }
+
+          // Vertical cracks
+          if ((x + y) % 6 === 0) {
+            ctx.strokeStyle = `rgba(0,0,0,0.55)`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(px + TILE_SIZE * 0.6, py + 3);
+            ctx.lineTo(px + TILE_SIZE * 0.4, py + TILE_SIZE - 3);
+            ctx.stroke();
+          }
+        } else {
+          // Floor tile: slightly bluish stone
+          const base = 25 + ((x * 3 + y * 5) % 8);
+          ctx.fillStyle = `rgb(${base}, ${base + 3}, ${base + 12})`;
+          ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+
+          // Noise specks
+          ctx.fillStyle = `rgba(140, 140, 170, 0.4)`;
+          if ((x + y) % 4 === 0) {
+            ctx.fillRect(px + 4, py + 9, 2, 2);
+          }
+          if ((x * 2 + y * 3) % 7 === 0) {
+            ctx.fillRect(px + 11, py + 3, 2, 2);
+          }
+        }
+      }
+    }
+
+    // Entrance arch
+    const ex = ENTRANCE_TILE_X * TILE_SIZE;
+    const ey = ENTRANCE_TILE_Y * TILE_SIZE;
+    ctx.fillStyle = "#272746";
+    ctx.fillRect(ex - 6, ey - 2, TILE_SIZE + 12, TILE_SIZE + 4);
+    ctx.fillStyle = "#b4b4da";
+    ctx.fillRect(ex, ey + 2, TILE_SIZE, TILE_SIZE);
+
+    // Subtle glowing runes around entrance
+    ctx.fillStyle = "rgba(130, 180, 255, 0.5)";
+    ctx.fillRect(ex + 2, ey + TILE_SIZE - 4, 3, 2);
+    ctx.fillRect(ex + TILE_SIZE - 5, ey + TILE_SIZE - 4, 3, 2);
+  }
+
+  function drawTorches() {
+    for (const t of torches) {
+      // Glow
+      const g = ctx.createRadialGradient(
+        t.x, t.y - 6, 0,
+        t.x, t.y - 6, 40
+      );
+      g.addColorStop(0, "rgba(255,220,160,0.9)");
+      g.addColorStop(0.4, "rgba(255,200,120,0.3)");
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(t.x - 40, t.y - 46, 80, 80);
+
+      // Torch sprite
+      ctx.fillStyle = "#3a2518";
+      ctx.fillRect(t.x - 2, t.y - 4, 4, 10);
+      ctx.fillStyle = "#ffdd88";
+      ctx.beginPath();
+      ctx.moveTo(t.x, t.y - 10);
+      ctx.lineTo(t.x - 4, t.y - 4);
+      ctx.lineTo(t.x + 4, t.y - 4);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawWorms() {
+    for (const w of worms) {
+      if (!w.alive) continue;
+      ctx.save();
+      ctx.translate(w.x, w.y);
+
+      // Segmented body
+      const segments = 4;
+      const segDist = w.r * 0.9;
+      for (let i = segments - 1; i >= 0; i--) {
+        const offset = i * segDist;
+        const r = w.r * (0.9 - i * 0.07);
+        const shade = 80 + i * 10;
+        ctx.fillStyle = `rgb(${shade}, ${110 + i * 8}, ${shade + 10})`;
+        ctx.beginPath();
+        ctx.arc(-offset, 0, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Head (front, slightly raised)
+      ctx.translate(w.r * 0.3, -w.r * 0.1);
+      ctx.fillStyle = "#4a7f32";
+      ctx.beginPath();
+      ctx.arc(0, 0, w.r * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Eyes
+      ctx.fillStyle = "#f7f7ff";
+      ctx.beginPath();
+      ctx.arc(-w.r * 0.25, -w.r * 0.25, w.r * 0.22, 0, Math.PI * 2);
+      ctx.arc(w.r * 0.25, -w.r * 0.25, w.r * 0.22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#101010";
+      ctx.beginPath();
+      ctx.arc(-w.r * 0.25, -w.r * 0.25, w.r * 0.11, 0, Math.PI * 2);
+      ctx.arc(w.r * 0.25, -w.r * 0.25, w.r * 0.11, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Fanged mouth
+      ctx.fillStyle = "#220000";
+      ctx.beginPath();
+      ctx.arc(0, w.r * 0.25, w.r * 0.4, 0, Math.PI, false);
+      ctx.fill();
+      ctx.fillStyle = "#f4f4f4";
+      ctx.beginPath();
+      ctx.moveTo(-w.r * 0.25, w.r * 0.25);
+      ctx.lineTo(-w.r * 0.18, w.r * 0.45);
+      ctx.lineTo(-w.r * 0.1, w.r * 0.25);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(w.r * 0.25, w.r * 0.25);
+      ctx.lineTo(w.r * 0.18, w.r * 0.45);
+      ctx.lineTo(w.r * 0.1, w.r * 0.25);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+    }
+  }
+
+  function drawPrincess() {
+    ctx.save();
+    ctx.translate(princess.x, princess.y);
+
+    // Dress
+    ctx.fillStyle = "#ff9fd6";
+    ctx.fillRect(-princess.w / 2, -princess.h / 2 + 5, princess.w, princess.h - 5);
+
+    // Hair
+    ctx.fillStyle = "#d6b06a";
+    ctx.fillRect(-princess.w / 2 - 4, -princess.h / 2 - 3, princess.w + 8, 12);
+
+    // Face
+    ctx.fillStyle = "#ffe6c6";
+    ctx.fillRect(-princess.w / 2 + 1, -princess.h / 2 + 1, princess.w - 2, 9);
+
+    // Eyes
+    ctx.fillStyle = "#623d2b";
+    ctx.fillRect(-princess.w / 2 + 3, -princess.h / 2 + 3, 2, 2);
+    ctx.fillRect(princess.w / 2 - 5, -princess.h / 2 + 3, 2, 2);
+
+    // Crown
+    ctx.fillStyle = "#ffdd44";
+    ctx.beginPath();
+    ctx.moveTo(-princess.w / 2 + 1, -princess.h / 2);
+    ctx.lineTo(0, -princess.h / 2 - 5);
+    ctx.lineTo(princess.w / 2 - 1, -princess.h / 2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawKnight() {
+    ctx.save();
+    ctx.translate(knight.x, knight.y);
+
+    // Body armor
+    ctx.fillStyle = invincibleTimer > 0 ? "#f7f7ff" : "#aeb7ff";
+    ctx.fillRect(-knight.w / 2, -knight.h / 2 + 4, knight.w, knight.h - 4);
+
+    // Helmet
+    ctx.fillStyle = "#d8ddff";
+    ctx.fillRect(-knight.w / 2, -knight.h / 2 - 1, knight.w, 7);
+
+    // Visor
+    ctx.fillStyle = "#222846";
+    ctx.fillRect(-knight.w / 2 + 2, -knight.h / 2 + 1, knight.w - 4, 3);
+
+    // Cape (behind)
+    ctx.fillStyle = "#902030";
+    ctx.beginPath();
+    ctx.moveTo(0, -knight.h / 2 + 2);
+    ctx.lineTo(-knight.w, knight.h / 2 + 4);
+    ctx.lineTo(-knight.w * 0.3, knight.h / 2 + 4);
+    ctx.closePath();
+    ctx.fill();
+
+    // Sword
+    const swordLen = 24;
+    let dirX = knight.facingX || (knight.facingY === 0 ? 1 : 0);
+    let dirY = knight.facingY;
+    const handX = dirX * 7;
+    const handY = dirY * 7;
+
+    let slashAngle = Math.atan2(dirY, dirX);
+    if (attackTimer > 0) {
+      const swing = (1 - attackTimer / 0.18) * Math.PI * 0.7;
+      slashAngle += dirX >= 0 ? swing : -swing;
+    }
+
+    const sx1 = handX;
+    const sy1 = handY + 2;
+    const sx2 = sx1 + Math.cos(slashAngle) * swordLen;
+    const sy2 = sy1 + Math.sin(slashAngle) * swordLen;
+
+    ctx.strokeStyle = "#f0f4ff";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(sx1, sy1);
+    ctx.lineTo(sx2, sy2);
+    ctx.stroke();
+
+    // Shield (opposite direction)
+    ctx.fillStyle = "#444a70";
+    const shieldX = -dirX * 7;
+    const shieldY = -dirY * 2;
+    ctx.beginPath();
+    ctx.arc(shieldX, shieldY + 4, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawAttackBox() {
+    if (attackTimer <= 0) return;
+    let dirX = knight.facingX || (knight.facingY === 0 ? 1 : 0);
+    let dirY = knight.facingY;
+    const atkLen = 30;
+    const atkW = 14;
+    const cx = knight.x;
+    const cy = knight.y;
+    let box;
+
+    if (Math.abs(dirX) >= Math.abs(dirY)) {
+      const x = cx + dirX * (knight.w / 2 + atkLen / 2);
+      box = {
+        x: x - atkLen / 2,
+        y: cy - atkW / 2,
+        w: atkLen,
+        h: atkW
+      };
+    } else {
+      const y = cy + dirY * (knight.h / 2 + atkLen / 2);
+      box = {
+        x: cx - atkW / 2,
+        y: y - atkLen / 2,
+        w: atkW,
+        h: atkLen
+      };
+    }
+
+    ctx.save();
+    ctx.globalAlpha = 0.22;
+    ctx.fillStyle = "#c4e0ff";
+    ctx.fillRect(box.x, box.y, box.w, box.h);
+    ctx.restore();
+  }
+
+  function drawVignette() {
+    const grad = ctx.createRadialGradient(
+      canvas.width / 2, canvas.height / 2, 60,
+      canvas.width / 2, canvas.height / 2, canvas.width
+    );
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(1, "rgba(0,0,0,0.5)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  function drawDirectionHint() {
+    if (phase === "escort") {
+      // Tiny arrow at screen edge roughly pointing to entrance
+      const exitWorld = {
+        x: (ENTRANCE_TILE_X + 0.5) * TILE_SIZE,
+        y: (ENTRANCE_TILE_Y + 0.5) * TILE_SIZE
+      };
+      const cx = knight.x;
+      const cy = knight.y;
+      const dx = exitWorld.x - cx;
+      const dy = exitWorld.y - cy;
+      const len = Math.sqrt(dx * dx + dy * dy) || 1;
+      const ndx = dx / len;
+      const ndy = dy / len;
+
+      const margin = 18;
+      let sx = canvas.width / 2 + ndx * (canvas.width / 2 - margin);
+      let sy = canvas.height / 2 + ndy * (canvas.height / 2 - margin);
+
+      // Clamp to edges
+      sx = clamp(sx, margin, canvas.width - margin);
+      sy = clamp(sy, margin, canvas.height - margin);
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      const angle = Math.atan2(ndy, ndx);
+      ctx.rotate(angle);
+
+      ctx.fillStyle = "rgba(255,255,255,0.7)";
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-10, -6);
+      ctx.lineTo(-10, 6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.scale(VIEW_SCALE, VIEW_SCALE);
+    ctx.translate(-cameraX, -cameraY);
+
+    drawMap();
+    drawTorches();
+    drawWorms();
+    drawPrincess();
+    drawKnight();
+    drawAttackBox();
+
+    ctx.restore();
+
+    drawVignette();
+    drawDirectionHint();
+  }
+
+  // --- Main loop ---
+
+  function update(dt) {
+    if (keys["KeyR"]) {
+      resetGame();
+      return;
+    }
+
+    if (phase === "dead" || phase === "won") {
+      updateCamera();
+      return;
+    }
+
+    handleInput(dt);
+    updateWorms(dt);
+    updatePrincess(dt);
+    handleCollisions(dt);
+    updateCamera();
+  }
+
+  function loop(timestamp) {
+    if (!lastTime) lastTime = timestamp;
+    let dt = (timestamp - lastTime) / 1000;
+    lastTime = timestamp;
+    dt = Math.min(dt, 0.05);
+
+    update(dt);
+    draw();
+
+    requestAnimationFrame(loop);
+  }
+
+  resetGame();
+  requestAnimationFrame(loop);
+</script>
+</body>
+</html>
